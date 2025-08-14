@@ -1,0 +1,20 @@
+# Stock data
+yfinance==0.2.65
+openpyxl==3.1.5
+pandas==2.2.2
+
+# Spark
+pyspark==3.5.1
+
+# MinIO client
+minio==7.2.7
+
+# Database
+psycopg2-binary==2.9.9
+
+# Airflow Providers
+apache-airflow-providers-apache-spark==4.4.0
+apache-airflow-providers-postgres==5.7.1
+
+# API calls
+requests==2.32.3
