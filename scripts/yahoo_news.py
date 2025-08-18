@@ -1,8 +1,15 @@
 import yfinance as yf
+import logging
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import when, col
 from pyspark.sql.types import StructType, StructField, StringType, TimestampType
 from datetime import datetime
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+logger = logging.getLogger(__name__)
 
 spark = SparkSession.builder \
     .appName("YFinanceNewsToMySQL") \
@@ -12,18 +19,20 @@ spark = SparkSession.builder \
 def fetch_news_records(ticker):
     try:
         ticker_obj = yf.Ticker(ticker)
-        news_list = ticker_obj.news
+        try:
+            news_list = ticker_obj.news
+        except Exception:
+            news_list = []
         if not news_list:
             return []
-
-        company_name = ticker_obj.info.get('longName', None)
+        try:
+            company_name = ticker_obj.info.get('longName', None)
+        except Exception:
+            company_name = None
         records = []
-
         for item in news_list:
             content = item.get("content", {}) or {}
-
             def pick(*paths):
-                """Try each possible path until one returns a value."""
                 for path in paths:
                     if isinstance(path, (list, tuple)):
                         ref = item if path[0] == "item" else content
@@ -41,7 +50,6 @@ def fetch_news_records(ticker):
                         if val is not None:
                             return val
                 return None
-
             title = pick("title")
             summary = pick("summary")
             link = pick(["item", "link"],
@@ -52,7 +60,6 @@ def fetch_news_records(ticker):
             publisher = pick("publisher",
                              ["item", "provider", "displayName"],
                              ["content", "provider", "displayName"])
-
             pub_date = pick("pubDate", "providerPublishTime")
             published_at = None
             if pub_date:
@@ -63,13 +70,11 @@ def fetch_news_records(ticker):
                         published_at = datetime.fromisoformat(pub_date.replace("Z", "+00:00"))
                 except Exception:
                     pass
-
             thumbnail_url = None
             thumb = pick("thumbnail")
             if thumb:
                 thumbnail_url = thumb.get("originalUrl") or \
                                 (thumb.get("resolutions", [{}])[0].get("url"))
-
             records.append({
                 "Ticker": ticker,
                 "CompanyName": company_name,
@@ -80,14 +85,10 @@ def fetch_news_records(ticker):
                 "Thumbnail_URL": thumbnail_url,
                 "Published_At": published_at
             })
-
         return records
-
     except Exception as e:
-        print(f"Error fetching news for {ticker}: {e}")
+        logger.error(f"Error fetching news for {ticker}: {e}")
         return []
-
-
 
 if __name__ == "__main__":
     tickers = [
@@ -107,12 +108,13 @@ if __name__ == "__main__":
         "PIDILITIND.NS","RECLTD.NS","SHREECEM.NS","SIEMENS.NS","TVSMOTOR.NS","VEDL.NS",
         "BANKBARODA.NS","PNB.NS","IDFCFIRSTB.NS"
     ]
-
     all_records = []
     for t in tickers:
-        print(f"Fetching news for {t}...")
-        all_records.extend(fetch_news_records(t))
-
+        logger.info(f"Fetching news for {t}...")
+        try:
+            all_records.extend(fetch_news_records(t))
+        except Exception as e:
+            logger.error(f"Error processing {t}: {e}")
     if all_records:
         schema = StructType([
             StructField("Ticker", StringType(), True),
@@ -124,21 +126,20 @@ if __name__ == "__main__":
             StructField("Thumbnail_URL", StringType(), True),
             StructField("Published_At", TimestampType(), True)
         ])
-
         spark_df = spark.createDataFrame(all_records, schema=schema)
-
         string_cols = ["Ticker", "CompanyName", "Title", "Summary", "Link", "Publisher", "Thumbnail_URL"]
         for c in string_cols:
             spark_df = spark_df.withColumn(c, when(col(c) == "", None).otherwise(col(c)))
-
         jdbc_url = "jdbc:mysql://mysql:3306/stock_db"
         properties = {
             "user": "stock_user",
             "password": "stock_password",
             "driver": "com.mysql.cj.jdbc.Driver"
         }
-
-        spark_df.write.jdbc(url=jdbc_url, table="news_table", mode="append", properties=properties)
-        print(f"News for {len(tickers)} tickers written to MySQL table 'news_table'.")
+        try:
+            spark_df.write.jdbc(url=jdbc_url, table="news_table", mode="append", properties=properties)
+            logger.info(f"News for {len(tickers)} tickers written to MySQL table 'news_table'.")
+        except Exception as e:
+            logger.error(f"Failed to write news to MySQL: {e}")
     else:
-        print("No news fetched.")
+        logger.warning("No news fetched.")

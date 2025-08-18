@@ -25,11 +25,12 @@ with DAG(
     run_spark_etl = BashOperator(
         task_id='run_spark_etl',
         bash_command=(
-            'spark-submit '
+            'docker exec spark-master /opt/spark/bin/spark-submit '
             '--master spark://spark-master:7077 '
             '--packages mysql:mysql-connector-java:8.0.33,org.postgresql:postgresql:42.6.0 '
             '/opt/spark-scripts/data_processing.py'
         )
     )
+
 
     run_spark_etl

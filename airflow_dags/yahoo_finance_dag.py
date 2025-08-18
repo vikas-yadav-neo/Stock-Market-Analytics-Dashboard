@@ -18,12 +18,13 @@ with DAG(
 ) as dag:
 
     run_spark_job = BashOperator(
-        task_id='run_spark_submit',
+        task_id="run_spark_submit",
         bash_command="""
-        /opt/spark/bin/spark-submit \
+            docker exec spark-master /opt/spark/bin/spark-submit \
             --packages mysql:mysql-connector-java:8.0.33 \
             /opt/spark-scripts/yahoo_finance.py
         """
     )
+
 
     run_spark_job

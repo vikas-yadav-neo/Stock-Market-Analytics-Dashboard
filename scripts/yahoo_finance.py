@@ -1,50 +1,69 @@
-import yfinance as yf
-import pandas as pd
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import when, isnan, col
+from pyspark.sql.functions import col, when, isnan, lit
+import yfinance as yf
+import logging
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+logger = logging.getLogger(__name__)
 
 spark = SparkSession.builder \
-    .appName("YFinanceToMySQL") \
+    .appName("YFinanceETL") \
     .config("spark.jars.packages", "mysql:mysql-connector-java:8.0.33") \
     .getOrCreate()
 
-def fetch_name(ticker):
+
+def fetch_company_name(ticker: str) -> str:
     try:
-        return yf.Ticker(ticker).info.get('longName', '')
-    except Exception:
-        return ''
-
-def clean_columns(df):
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = ['_'.join(filter(None, map(str, col))).strip() for col in df.columns]
-
-    rename_map = {}
-    for col in df.columns:
-        if col.startswith("Open"):
-            rename_map[col] = "Open"
-        elif col.startswith("High"):
-            rename_map[col] = "High"
-        elif col.startswith("Low"):
-            rename_map[col] = "Low"
-        elif col.startswith("Close"):
-            rename_map[col] = "Close"
-        elif col.startswith("Volume"):
-            rename_map[col] = "Volume"
-        elif col == "Date":
-            rename_map[col] = "Date"
-    df.rename(columns=rename_map, inplace=True)
-    return df
+        return yf.Ticker(ticker).info.get("longName", "")
+    except Exception as e:
+        logger.error(f"Failed to fetch company name for {ticker}: {e}")
+        return ""
 
 
-def fetch_stock_data(ticker, start, end):
-    df = yf.download(ticker, start=start, end=end, progress=False)
-    if df.empty:
+def fetch_stock_to_spark(ticker: str, start: str, end: str):
+    try:
+        df = yf.download(ticker, start=start, end=end, progress=False)
+        if df.empty:
+            logger.warning(f"No data for {ticker}")
+            return None
+
+        df.reset_index(inplace=True)
+        df['Ticker'] = ticker
+        df['CompanyName'] = fetch_company_name(ticker)
+
+        new_cols = []
+        for c in df.columns:
+            if isinstance(c, tuple):
+                c_name = "_".join([str(i) for i in c if i])
+            else:
+                c_name = c
+            if "Open" in c_name:
+                c_name = "Open"
+            elif "High" in c_name:
+                c_name = "High"
+            elif "Low" in c_name:
+                c_name = "Low"
+            elif "Close" in c_name and "Adj" not in c_name:
+                c_name = "Close"
+            elif "Volume" in c_name:
+                c_name = "Volume"
+            new_cols.append(c_name)
+        df.columns = new_cols
+
+        return spark.createDataFrame(df)
+    except Exception as e:
+        logger.error(f"Failed to fetch data for {ticker}: {e}")
         return None
-    df.reset_index(inplace=True)
-    df['Ticker'] = ticker
-    df['CompanyName'] = fetch_name(ticker)
-    df = clean_columns(df)
+
+
+def handle_nulls(df, numeric_cols):
+    for c in numeric_cols:
+        df = df.withColumn(c, when(isnan(col(c)) | col(c).isNull(), None).otherwise(col(c)))
     return df
+
 
 if __name__ == "__main__":
     tickers = list(set([
@@ -68,32 +87,22 @@ if __name__ == "__main__":
         # Bank Nifty
         "BANKBARODA.NS","PNB.NS","IDFCFIRSTB.NS"
     ]))
-
     start_date = "2020-01-01"
-    end_date = "2025-08-13"
+    end_date = "2025-08-18"
 
-    all_dfs = []
+    dfs = []
     for t in tickers:
-        print(f"Fetching {t}...")
-        try:
-            df = fetch_stock_data(t, start_date, end_date)
-            if df is not None:
-                all_dfs.append(df)
-        except Exception as e:
-            print(f"Error fetching {t}: {e}")
+        logger.info(f"Fetching {t}...")
+        df = fetch_stock_to_spark(t, start_date, end_date)
+        if df:
+            numeric_cols = ["Open", "High", "Low", "Close", "Volume"]
+            df = handle_nulls(df, numeric_cols)
+            dfs.append(df)
 
-    if all_dfs:
-        combined_df = pd.concat(all_dfs, ignore_index=True)
-        print("Combined columns:", combined_df.columns.tolist())
-
-        spark_df = spark.createDataFrame(combined_df)
-
-        numeric_cols = ["Open", "High", "Low", "Close", "Volume"]
-        for c in numeric_cols:
-            spark_df = spark_df.withColumn(
-                c,
-                when(isnan(col(c)) | col(c).isNull(), None).otherwise(col(c))
-            )
+    if dfs:
+        combined_df = dfs[0]
+        for df in dfs[1:]:
+            combined_df = combined_df.unionByName(df)
 
         jdbc_url = "jdbc:mysql://mysql:3306/stock_db"
         properties = {
@@ -101,8 +110,10 @@ if __name__ == "__main__":
             "password": "stock_password",
             "driver": "com.mysql.cj.jdbc.Driver"
         }
-
-        spark_df.write.jdbc(url=jdbc_url, table="nifty100_full", mode="append", properties=properties)
-        print(f"Data for {len(tickers)} tickers written to MySQL.")
+        try:
+            combined_df.write.jdbc(url=jdbc_url, table="nifty100_full", mode="overwrite", properties=properties)
+            logger.info(f"Data for {len(dfs)} tickers written to MySQL successfully.")
+        except Exception as e:
+            logger.error(f"Failed to write data to MySQL: {e}")
     else:
-        print("No data fetched.")
+        logger.warning("No data fetched for any ticker.")
